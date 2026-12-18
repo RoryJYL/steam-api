@@ -16,6 +16,7 @@ export const SteamProfile = z.object({
       iconUrl: z.string(),
       playtimeMinutes: z.number(),
       lastPlayed: z.string(),
+      completedAt: z.string().nullable().optional(),
       earnedAchievements: z.number(),
       totalAchievements: z.number(),
       achievementDetails: z

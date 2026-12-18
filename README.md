@@ -4,10 +4,15 @@ Cloudflare Worker that fetches Steam profile + achievement data and caches it in
 
 ## Endpoints
 
-- `GET /api/profile-summary` — Steam profile + perfect games (100% achievements) with counts. Optional `?refresh=true` to force refresh.
+- `GET /api/profile-summary` — Steam profile and perfect games. Query parameters cannot force a refresh.
+- `GET /api/presence` — Steam presence, cached for five minutes.
 - `GET /api/achievement-details/:appId` — full achievement details for one game.
 
-OpenAPI docs at `/`.
+## Administration
+
+Open `/admin/docs` after signing in to Cloudflare Access. In Swagger UI, select **POST /admin/refresh** and use **Try it out** to refresh the profile and see the result. The request must come from the same origin. The schemas are served at `/admin/openapi.json` and `/admin/openapi.yaml`. ReDoc is disabled.
+
+The self-hosted Access application **Steam API Admin** covers `/admin` and its descendants. It uses the **Cloudflare account members** policy and a 24-hour session. If you recreate it, set `ADMIN_ACCESS_AUD` in `wrangler.jsonc` to its new audience tag. Without a matching Access context the Worker denies access. Version URLs are disabled to prevent access to old handlers. The production `/api/*` routes remain public.
 
 ## Data flow
 
@@ -31,10 +36,9 @@ Cron pre-warms every 6 hours.
 
 Refresh strategy:
 
-- cron every 6 hours runs the full crawl and refreshes the cache
-- HTTP requests are pure reads: cached data is returned as-is (fresh or not), a ~75s crawl never runs in the request path
-- `?refresh=true` forces a manual crawl (also happens automatically on first request when the cache is cold)
-- on crawl failure requests fall back to the stale cache
+- Cron runs every six hours. Only the most recently played eligible games are checked for achievement updates.
+- Public reads use the last snapshot regardless of age. An empty cache triggers an initial fetch.
+- If a manual refresh fails, the endpoint returns 502 and preserves the previous snapshot.
 
 ## Setup
 
@@ -71,4 +75,6 @@ pnpm install
 wrangler dev --kv STEAM_CACHE
 ```
 
-First request to `/api/profile-summary` will crawl all games (rate limited, ~300ms per game).
+Run `pnpm typecheck` after installing dependencies and whenever Wrangler bindings change. It generates the ignored `worker-configuration.d.ts` before running TypeScript. `src/global.d.ts` declares the API key type for checkouts without a local `.dev.vars`.
+
+Run `pnpm test` with Node.js 24 to test the bundled Worker against mock platform responses and in-memory KV. No production credentials are required.

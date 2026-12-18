@@ -16,11 +16,15 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "steam-api",
   "main": "src/index.ts",
+  // Old versions have public docs and can force-refresh production KV.
+  "preview_urls": false,
   "compatibility_date": "2026-01-03",
   "observability": {
     "enabled": true
   },
   "vars": {
+    // Audience tag of the Access application protecting /admin.
+    "ADMIN_ACCESS_AUD": "94ce85e3e7acda5edc56a1a006767efd9920c18be2ff24b955366789a5d5310d",
     "ALLOWED_DOMAINS": "rorytech.com",
     "STEAM_ID64": "76561198215402772"
   },

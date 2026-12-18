@@ -3,14 +3,17 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { AchievementDetailsGet } from "./endpoints/achievement-details";
 import { SteamPresenceGet } from "./endpoints/presence";
-import { SteamProfileGet } from "./endpoints/steam-profile";
+import {
+  SteamProfileGet,
+  SteamProfileRefresh,
+} from "./endpoints/steam-profile";
 import { fetchSteamProfile } from "./services/steam";
 
 const app = new Hono<{ Bindings: Env }>();
 
-// 根据 ALLOWED_DOMAINS 配置访问控制
+// CORS only applies to the public blog API.
 app.use(
-  "*",
+  "/api/*",
   cors({
     origin: (origin, c) => {
       const allowedDomainsRaw: string = c.env.ALLOWED_DOMAINS || "";
@@ -49,10 +52,34 @@ app.use(
   }),
 );
 
-const openapi = fromHono(app, {
-  docs_url: "/",
+app.use("/admin/*", async (c, next) => {
+  c.header("Cache-Control", "private, no-store");
+  // Only trust the runtime's Access context, including on alternate hostnames.
+  const { access } = c.executionCtx as ExecutionContext;
+  if (!access?.aud || access.aud !== c.env.ADMIN_ACCESS_AUD) {
+    return c.json({ error: "Access denied" }, 403);
+  }
+  if (
+    c.req.method === "POST" &&
+    c.req.header("Origin") !== new URL(c.req.url).origin
+  ) {
+    return c.json({ error: "Same-origin request required" }, 403);
+  }
+  await next();
+  // Chanfana returns its own Response for the docs and schemas.
+  c.header("Cache-Control", "private, no-store");
 });
 
+app.get("/admin", (c) => c.redirect("/admin/docs"));
+app.get("/admin/", (c) => c.redirect("/admin/docs"));
+
+const openapi = fromHono(app, {
+  docs_url: "/admin/docs",
+  openapi_url: "/admin/openapi.json",
+  redoc_url: null,
+});
+
+openapi.post("/admin/refresh", SteamProfileRefresh);
 openapi.get("/api/profile-summary", SteamProfileGet);
 openapi.get("/api/presence", SteamPresenceGet);
 openapi.get("/api/achievement-details/:appId", AchievementDetailsGet);
@@ -80,3 +107,6 @@ export default {
     );
   },
 };
+
+export { GameAdmin } from "./admin";
+export { GameContext } from "./context";

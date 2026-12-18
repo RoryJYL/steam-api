@@ -3,10 +3,12 @@
   "version": "0.0.1",
   "private": true,
   "scripts": {
+    "test": "wrangler deploy --dry-run --outdir .wrangler/test-build && node --test tests/*.test.mjs",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev --port 8788",
     "start": "wrangler dev --port 8788",
     "cf-typegen": "wrangler types",
+    "typecheck": "wrangler types && tsc --noEmit",
     "lint": "biome lint",
     "format": "biome check --write"
   },

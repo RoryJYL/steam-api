@@ -1,3 +1,4 @@
+import type { SteamProfileData } from "../types";
 import { sleep } from "../utils/rate-limiter";
 import {
   type AchievementDetails,
@@ -9,8 +10,10 @@ import {
   updatePerfectGamesIndex,
 } from "./achievement-cache";
 import {
+  completionTime,
   type GameProgressSnapshot,
   getCachedProfile,
+  orderPerfectGames,
   setCachedProfile,
 } from "./cache";
 import { saveGamesIndex } from "./games-index";
@@ -279,7 +282,7 @@ async function fetchStoreHeaderImage(appId: number): Promise<string> {
 /**
  * 获取候选游戏的全成就状态，逐游戏限流请求
  */
-async function fetchAchievementProgress(
+export async function fetchAchievementProgress(
   apiKey: string,
   steamId: string,
   candidates: SteamOwnedGame[],
@@ -300,7 +303,7 @@ async function fetchAchievementProgress(
         appid: String(game.appid),
         l: "schinese",
       });
-      if (stats.playerstats?.achievements) {
+      if (stats.playerstats?.achievements?.length) {
         progressMap.set(game.appid, stats.playerstats.achievements);
       }
     } catch (error) {
@@ -333,7 +336,8 @@ async function updateNewPerfectGameDetails(
   apiKey: string,
   perfectGames: PerfectGame[],
   index: PerfectGamesIndex,
-): Promise<void> {
+): Promise<Map<number, AchievementDetails>> {
+  const fresh = new Map<number, AchievementDetails>();
   const existing = new Map(index.games.map((g) => [g.appId, g]));
   const toFetch = perfectGames.filter(({ game, earned, progress }) => {
     if (progress.length === 0) {
@@ -345,7 +349,7 @@ async function updateNewPerfectGameDetails(
   });
 
   if (toFetch.length === 0) {
-    return;
+    return fresh;
   }
 
   console.log(`发现 ${toFetch.length} 个需要更新成就详情的全成就游戏...`);
@@ -404,9 +408,10 @@ async function updateNewPerfectGameDetails(
             ),
             hidden: schemaAchievement.hidden === 1,
             achieved,
-            unlockTime: achieved
-              ? new Date((playerStats?.unlocktime ?? 0) * 1000).toISOString()
-              : "",
+            unlockTime:
+              achieved && playerStats?.unlocktime
+                ? new Date(playerStats.unlocktime * 1000).toISOString()
+                : "",
             percent: Number(percentMap.get(schemaAchievement.name) ?? 0),
           };
         },
@@ -419,6 +424,7 @@ async function updateNewPerfectGameDetails(
       };
 
       await saveAchievementDetails(kv, game.appid, details);
+      fresh.set(game.appid, details);
 
       if (i < toFetch.length - 1) {
         await sleep(RATE_LIMIT_MS);
@@ -430,47 +436,57 @@ async function updateNewPerfectGameDetails(
 
   await updatePerfectGamesIndex(
     kv,
-    perfectGames.map(({ game, earned, total }) => ({
-      appId: game.appid,
-      name: game.name,
-      earnedAchievements: earned,
-      totalAchievements: total,
-    })),
+    // A failed fetch must not prevent retries on subsequent refreshes.
+    perfectGames
+      .filter(
+        ({ game, earned }) =>
+          fresh.has(game.appid) ||
+          existing.get(game.appid)?.earnedAchievements === earned,
+      )
+      .map(({ game, earned, total }) => ({
+        appId: game.appid,
+        name: game.name,
+        earnedAchievements: earned,
+        totalAchievements: total,
+      })),
   );
-  console.log(`索引已更新，共 ${perfectGames.length} 个全成就游戏`);
+  return fresh;
+}
+
+export async function fetchOwnedGames(apiKey: string, steamId: string) {
+  const result = await steamApi<{ response: { games: SteamOwnedGame[] } }>(
+    apiKey,
+    "/IPlayerService/GetOwnedGames/v0001/",
+    {
+      steamid: steamId,
+      include_appinfo: "1",
+      include_played_free_games: "1",
+      format: "json",
+    },
+  );
+  return result.response.games ?? [];
 }
 
 export async function fetchSteamProfile(
   kv: KVNamespace,
   apiKey: string,
   steamId: string,
-): Promise<void> {
+): Promise<SteamProfileData | null> {
   const previous = await getCachedProfile(kv);
 
-  const [summaryResponse, gamesResponse] = await Promise.all([
+  const [summaryResponse, games] = await Promise.all([
     steamApi<{ response: { players: SteamPlayerSummary[] } }>(
       apiKey,
       "/ISteamUser/GetPlayerSummaries/v0002/",
       { steamids: steamId },
     ),
-    steamApi<{ response: { games: SteamOwnedGame[] } }>(
-      apiKey,
-      "/IPlayerService/GetOwnedGames/v0001/",
-      {
-        steamid: steamId,
-        include_appinfo: "1",
-        include_played_free_games: "1",
-        format: "json",
-      },
-    ),
+    fetchOwnedGames(apiKey, steamId),
   ]);
 
   const player = summaryResponse.response.players[0];
   if (!player) {
     throw new Error("Steam profile not found, is the profile public?");
   }
-
-  const games = gamesResponse.response.games ?? [];
 
   // presence 端点只拿得到 appid，靠这份索引补游戏名和总时长（已玩的才有意义）
   // 拿不到游戏库时不写：宁可留着旧索引，也不要把它清空
@@ -508,6 +524,12 @@ export async function fetchSteamProfile(
     freshWindow,
   );
 
+  // Test actual upstream results before merging in previous progress.
+  if (!progressMap.size) {
+    if (previous) return null;
+    throw new Error("No achievement progress returned");
+  }
+
   // 以旧快照为底：不在刷新窗口内的游戏保留上次数据，
   // 窗口内抓取失败的也保留旧数据——刷新永远不会让缓存比之前更差
   const merged = new Map<
@@ -535,17 +557,6 @@ export async function fetchSteamProfile(
     }
   }
 
-  if (merged.size === 0) {
-    if (previous) {
-      // 本轮没拿到任何新数据（Steam 故障或统计不可见），保留旧缓存
-      console.warn("Refresh got no data, keeping previous cache");
-      return;
-    }
-    throw new Error(
-      "No achievement progress returned, is the Steam profile's game details set to public?",
-    );
-  }
-
   // 全成就判定：earned == total > 0
   const perfectGames: PerfectGame[] = candidates
     .flatMap((game) => {
@@ -561,18 +572,34 @@ export async function fetchSteamProfile(
           ]
         : [];
     })
-    .filter(({ earned, total }) => earned === total && total > 0)
-    .sort((a, b) => b.game.rtime_last_played - a.game.rtime_last_played);
+    .filter(({ earned, total }) => earned === total && total > 0);
 
   const index = await getPerfectGamesIndex(kv);
-  await updateNewPerfectGameDetails(kv, apiKey, perfectGames, index);
+  const freshDetails = await updateNewPerfectGameDetails(
+    kv,
+    apiKey,
+    perfectGames,
+    index,
+  );
 
-  // 从 KV 读回详情组装 profile
+  // Newly written KV values may still be stale when read back.
   const perfectGamesWithDetails = await Promise.all(
-    perfectGames.map(async ({ game, earned, total }) => {
-      const details = await getAchievementDetails(kv, game.appid);
+    perfectGames.map(async ({ game, earned, total, progress }) => {
+      const details =
+        freshDetails.get(game.appid) ??
+        (await getAchievementDetails(kv, game.appid));
+      const prior = previous?.data.perfectGames?.find(
+        (g) => g.appId === game.appid,
+      );
+      const completedAt = progress.length
+        ? completionTime(
+            progress.map((a) => a.unlocktime * 1000),
+            total,
+          )
+        : prior?.completedAt;
       return {
         appId: game.appid,
+        completedAt,
         name: game.name,
         iconUrl:
           details?.headerImageUrl ||
@@ -604,16 +631,14 @@ export async function fetchSteamProfile(
     progressSnapshot[appId] = { earned, total };
   }
 
-  await setCachedProfile(
-    kv,
-    {
-      steamId: player.steamid,
-      personaName: player.personaname,
-      avatarUrl: player.avatarfull,
-      profileUrl: player.profileurl,
-      totalAchievements,
-      perfectGames: perfectGamesWithDetails,
-    },
-    progressSnapshot,
-  );
+  const profile = orderPerfectGames({
+    steamId: player.steamid,
+    personaName: player.personaname,
+    avatarUrl: player.avatarfull,
+    profileUrl: player.profileurl,
+    totalAchievements,
+    perfectGames: perfectGamesWithDetails,
+  });
+  await setCachedProfile(kv, profile, progressSnapshot);
+  return profile;
 }

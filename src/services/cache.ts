@@ -13,6 +13,38 @@ interface CachedData {
   progress?: Record<string, GameProgressSnapshot>;
 }
 
+export function completionTime(times: number[], total: number) {
+  if (
+    !total ||
+    times.length !== total ||
+    !times.every((t) => t > 0 && Number.isFinite(t))
+  )
+    return null;
+  return new Date(Math.max(...times)).toISOString();
+}
+
+export function orderPerfectGames(profile: SteamProfileData) {
+  const games = profile.perfectGames ?? [];
+  for (const game of games) {
+    if (game.completedAt) continue;
+    // Legacy snapshots only have per-achievement unlock times. Stale DLC
+    // details with fewer achievements cannot establish a completion date.
+    const details = game.achievementDetails?.achievements as
+      | { achieved: boolean; unlockTime: string }[]
+      | undefined;
+    const times =
+      details?.filter((a) => a.achieved).map((a) => Date.parse(a.unlockTime)) ??
+      [];
+    game.completedAt = completionTime(times, game.totalAchievements);
+  }
+  games.sort(
+    (a, b) =>
+      (b.completedAt ?? "").localeCompare(a.completedAt ?? "") ||
+      a.appId - b.appId,
+  );
+  return profile;
+}
+
 export async function getCachedProfile(
   kv: KVNamespace,
 ): Promise<CachedData | null> {
@@ -22,6 +54,7 @@ export async function getCachedProfile(
     return null;
   }
 
+  orderPerfectGames(cached.data);
   return cached;
 }
 
