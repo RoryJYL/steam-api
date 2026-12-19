@@ -84,6 +84,7 @@ async function fetchStoreAssets(
     };
     const response = await fetch(
       `${STORE_BROWSE_URL}?input_json=${encodeURIComponent(JSON.stringify(input))}`,
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
     );
     if (!response.ok) {
       return null;
@@ -92,8 +93,8 @@ async function fetchStoreAssets(
       response?: { store_items?: { assets?: StoreBrowseAssets }[] };
     };
     return data.response?.store_items?.[0]?.assets ?? null;
-  } catch (error) {
-    console.error(`IStoreBrowseService failed for ${appId}:`, error);
+  } catch {
+    console.error(`IStoreBrowseService failed for ${appId}`);
     return null;
   }
 }
@@ -148,6 +149,7 @@ export async function resolveHeaderImageUrl(
 const ACHIEVEMENT_IMAGE_BASE =
   "https://shared.akamai.steamstatic.com/community_assets/images/apps";
 
+const REQUEST_TIMEOUT_MS = 15000;
 const RATE_LIMIT_MS = 300;
 
 // 免费计划 Worker 每次调用最多 50 个子请求，装不下全部候选游戏。
@@ -230,19 +232,33 @@ export async function steamApi<T>(
 
     let response: Response;
     try {
-      response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+      response = await fetch(url, {
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
     } catch (error) {
-      // workerd 对网络层失败的 error.message 是空的，必须拼出可读信息
-      lastError = `request failed: ${
-        error instanceof Error && error.message ? error.message : String(error)
-      }`;
+      // Fetch errors may include the URL and its API key.
+      lastError =
+        error instanceof Error && error.name === "TimeoutError"
+          ? "timeout"
+          : "network error";
       continue;
     }
 
     if (response.ok) {
-      return (await response.json()) as T;
+      try {
+        return (await response.json()) as T;
+      } catch {
+        throw new Error(`Steam API ${path} returned invalid JSON`);
+      }
     }
     lastError = `HTTP ${response.status}`;
+    await response.body?.cancel();
+    if (
+      response.status !== 408 &&
+      response.status !== 429 &&
+      response.status < 500
+    )
+      break;
   }
 
   throw new Error(`Steam API ${path} failed: ${lastError}`);
@@ -260,6 +276,7 @@ async function fetchStoreHeaderImage(appId: number): Promise<string> {
   try {
     const response = await fetch(
       `https://store.steampowered.com/api/appdetails?appids=${appId}&filters=basic`,
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
     );
     if (!response.ok) {
       return "";
@@ -273,8 +290,8 @@ async function fetchStoreHeaderImage(appId: number): Promise<string> {
       return "";
     }
     return entry.data?.header_image ?? "";
-  } catch (error) {
-    console.error(`appdetails failed for ${appId}:`, error);
+  } catch {
+    console.error(`appdetails failed for ${appId}`);
     return "";
   }
 }
@@ -640,5 +657,17 @@ export async function fetchSteamProfile(
     perfectGames: perfectGamesWithDetails,
   });
   await setCachedProfile(kv, profile, progressSnapshot);
+  // Some eligible games have stats but no achievements. Missing progress
+  // is a diagnostic count, not a claim that these games require backfill.
+  console.log("Steam progress snapshot", {
+    candidates: candidates.length,
+    checked: freshWindow.length,
+    fresh: progressMap.size,
+    retained: merged.size - progressMap.size,
+    withoutProgress: candidates.length - merged.size,
+    perfectWithoutDetails: perfectGamesWithDetails.filter(
+      (g) => !g.achievementDetails,
+    ).length,
+  });
   return profile;
 }

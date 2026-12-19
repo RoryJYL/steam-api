@@ -103,7 +103,8 @@ test("the old docs are gone and admin requires the correct Access application", 
 test("blog reads remain public and refresh=true cannot bypass the cache", async (t) => {
   const { entries, request, upstream } = fixture(t);
   const timestamp = Date.now();
-  entries.set("steam:profile:data", { timestamp, data: { name: "cached" } });
+  const data = { perfectGames: [{ appId: 1 }] };
+  entries.set("steam:profile:data", { timestamp, data });
   entries.set("steam:presence:snapshot", { data: null, fetchedAt: timestamp });
   entries.set("steam:achievements:v5:1", { achievements: [] });
   for (const path of [
@@ -116,7 +117,7 @@ test("blog reads remain public and refresh=true cannot bypass the cache", async 
     assert.equal(res.status, 200, path);
     assert.equal(res.headers.get("Access-Control-Allow-Origin"), blog);
     if (path.includes("profile-summary"))
-      assert.deepEqual(await res.json(), { name: "cached" });
+      assert.deepEqual(await res.json(), data);
   }
   assert.equal(upstream.mock.callCount(), 0);
 });
@@ -346,4 +347,165 @@ test("a failed details refresh stays retryable and a successful retry bypasses s
     game.completedAt,
   );
   assert.equal(entries.get("steam:perfect_games_index:v5").games.length, 1);
+});
+
+test("only currently published perfect games expose details, even with a stale index", async (t) => {
+  const { entries, request, upstream } = fixture(t);
+  const path = "/api/achievement-details/";
+  entries.set("steam:achievements:v5:42", { achievements: [{ name: "old" }] });
+  entries.set("steam:perfect_games_index:v5", { games: [{ appId: 42 }] });
+  assert.equal((await request(`${path}42`)).status, 404);
+  entries.set("steam:profile:data", {
+    timestamp: Date.now(),
+    data: { perfectGames: [{ appId: 42 }] },
+  });
+  const visible = await request(`${path}42`);
+  assert.equal(visible.status, 200);
+  assert.equal(visible.headers.get("Cache-Control"), "no-store");
+  for (const id of ["-1", "4.2", "4.2e1", "042", "0", "4294967296"]) {
+    assert.equal((await request(path + id)).status, 400);
+  }
+  entries.get("steam:profile:data").data.perfectGames = [];
+  const removed = await request(`${path}42`);
+  assert.equal(removed.status, 404);
+  assert.deepEqual(
+    await removed.json(),
+    await (await request(`${path}43`)).json(),
+  );
+  assert.equal(upstream.mock.callCount(), 0);
+});
+
+test("legacy Steam presence exposes only display fields and hides offline games", async (t) => {
+  const { entries, request } = fixture(t);
+  const game = { title: "Game", imageUrl: "cover", playtimeMinutes: 25 };
+  const data = {
+    onlineStatus: "online",
+    lastLogoff: "private",
+    fetchedAt: "private",
+    game: { ...game, appId: 42 },
+  };
+  entries.set("steam:presence:snapshot", { fetchedAt: Date.now(), data });
+  const read = async () => (await request("/api/presence")).json();
+  assert.deepEqual(await read(), { onlineStatus: "online", game });
+  data.onlineStatus = "offline";
+  assert.deepEqual(await read(), { onlineStatus: "offline", game: null });
+});
+
+test("permanent Steam errors do not retry or log request credentials", async (t) => {
+  const { upstream, request } = fixture(t);
+  const logs = t.mock.method(console, "error", () => {});
+  upstream.mock.mockImplementation(
+    async () => new Response("credential", { status: 403 }),
+  );
+  assert.equal(await (await request("/api/presence")).json(), null);
+  assert.equal(upstream.mock.callCount(), 1);
+  assert.doesNotMatch(
+    logs.mock.calls.flatMap((c) => c.arguments).join(" "),
+    /credential|key=mock/,
+  );
+});
+
+test("a full progress snapshot survives the 30-game window, including older perfect games", async (t) => {
+  const { entries, upstream, refresh } = fixture(t);
+  const log = t.mock.method(console, "log", () => {});
+  const games = Array.from({ length: 130 }, (_, i) => ({
+    appid: i + 1,
+    name: String(i + 1),
+    playtime_forever: 10,
+    has_community_visible_stats: true,
+    rtime_last_played: i + 1,
+  }));
+  const progress = Object.fromEntries(
+    games.map(({ appid }) => [appid, { earned: 1, total: 2 }]),
+  );
+  progress[1] = { earned: 3, total: 3 };
+  const completedAt = "2025-01-01T00:00:00.000Z";
+  entries.set("steam:profile:data", {
+    timestamp: 1,
+    progress,
+    data: { perfectGames: [{ appId: 1, completedAt }] },
+  });
+  entries.set("steam:achievements:v5:1", {
+    achievements: [],
+    headerImageUrl: "cover",
+  });
+  const checked = [];
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) =>
+    timer(fn, ms === 300 ? 0 : ms, ...args),
+  );
+  upstream.mock.mockImplementation(async (url) => {
+    const id = new URL(url).searchParams.get("appid");
+    if (id) checked.push(Number(id));
+    return Response.json({
+      response: { players: [{ steamid: "1" }], games },
+      playerstats: { achievements: [{ achieved: 1 }, { achieved: 0 }] },
+    });
+  });
+  const res = await refresh(owner, origin);
+  assert.equal(res.status, 200);
+  const profile = await res.json();
+  assert.deepEqual(
+    checked,
+    Array.from({ length: 30 }, (_, i) => 130 - i),
+  );
+  assert.deepEqual(log.mock.calls.at(-1).arguments, [
+    "Steam progress snapshot",
+    {
+      candidates: 130,
+      checked: 30,
+      fresh: 30,
+      retained: 100,
+      withoutProgress: 0,
+      perfectWithoutDetails: 0,
+    },
+  ]);
+  assert.equal(profile.totalAchievements, 132);
+  assert.equal(profile.perfectGames[0].appId, 1);
+  assert.equal(profile.perfectGames[0].completedAt, completedAt);
+  assert.deepEqual(entries.get("steam:profile:data").progress, progress);
+});
+
+test("a scheduled refresh without fresh results fails and preserves the old snapshot", async (t) => {
+  const { entries, env, upstream } = fixture(t);
+  t.mock.method(console, "error", () => {});
+  entries.set("steam:profile:data", {
+    timestamp: 1,
+    data: { perfectGames: [] },
+  });
+  upstream.mock.mockImplementation(async () =>
+    Response.json({ response: { players: [{}], games: [] } }),
+  );
+  let cron;
+  await worker.scheduled({}, env, {
+    waitUntil(task) {
+      cron = task;
+    },
+  });
+  await assert.rejects(cron, /no fresh progress/);
+  assert.equal(entries.get("steam:profile:data").timestamp, 1);
+});
+
+test("fresh Steam presence filters nonpublic profiles, including cached game titles", async (t) => {
+  const { entries, request, upstream } = fixture(t);
+  entries.set("steam:games:index", {
+    5: { name: "hidden", playtimeMinutes: 99 },
+  });
+  entries.set("steam:header-image:5", "cover");
+  upstream.mock.mockImplementation(async () =>
+    Response.json({
+      response: {
+        players: [
+          {
+            personastate: 1,
+            communityvisibilitystate: 1,
+            gameid: "5",
+            lastlogoff: 1234,
+          },
+        ],
+      },
+    }),
+  );
+  const res = await request("/api/presence");
+  assert.deepEqual(await res.json(), { onlineStatus: "offline", game: null });
 });

@@ -19,6 +19,7 @@ export class SteamProfileGet extends OpenAPIRoute {
   };
 
   async handle(c: AppContext) {
+    c.header("Cache-Control", "no-store");
     const cached = await getCachedProfile(c.env.STEAM_CACHE);
     if (cached) return c.json(cached.data);
     return refresh(c);

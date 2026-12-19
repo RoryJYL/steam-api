@@ -29,7 +29,6 @@ interface SteamPlayerSummary {
   personastate?: number;
   gameid?: string;
   gameextrainfo?: string;
-  lastlogoff?: number;
   communityvisibilitystate?: number;
 }
 
@@ -72,8 +71,14 @@ function toPresence(
   player: SteamPlayerSummary,
   games: GamesIndex,
   imageUrl: string | null,
-  now: number,
 ): SteamPresenceData {
+  if (
+    player.personastate !== PERSONA_STATE_ONLINE ||
+    (player.communityvisibilitystate != null &&
+      player.communityvisibilitystate !== 3)
+  )
+    return { onlineStatus: "offline", game: null };
+
   // gameid 是字符串；非 Steam 快捷方式没有 gameid，"0" 也当没有
   const appId = Number(player.gameid) || null;
   const known = appId ? games[String(appId)] : undefined;
@@ -85,20 +90,14 @@ function toPresence(
     (appId ? `Steam 游戏 #${appId}` : null);
 
   return {
-    onlineStatus:
-      player.personastate === PERSONA_STATE_ONLINE ? "online" : "offline",
+    onlineStatus: "online",
     game: title
       ? {
-          appId,
           title,
           imageUrl,
           playtimeMinutes: known?.playtimeMinutes ?? null,
         }
       : null,
-    lastLogoff: player.lastlogoff
-      ? new Date(player.lastlogoff * 1000).toISOString()
-      : null,
-    fetchedAt: new Date(now).toISOString(),
   };
 }
 
@@ -136,7 +135,7 @@ async function refresh(
       : null;
 
     const next: Snapshot = {
-      data: toPresence(player, games, imageUrl, now),
+      data: toPresence(player, games, imageUrl),
       fetchedAt: now,
     };
     await writeSnapshot(kv, next);

@@ -52,6 +52,9 @@ export class SteamPresenceGet extends OpenAPIRoute {
       return c.json(null);
     }
 
+    // Existing KV snapshots can still contain an offline game.
+    if (parsed.data?.onlineStatus === "offline")
+      return c.json({ onlineStatus: "offline", game: null });
     return c.json(parsed.data);
   }
 }
