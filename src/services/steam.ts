@@ -252,7 +252,11 @@ export async function steamApi<T>(
       }
     }
     lastError = `HTTP ${response.status}`;
-    await response.body?.cancel();
+    try {
+      await response.body?.cancel();
+    } catch {
+      // A stream error may include the full URL. Retry based on HTTP status.
+    }
     if (
       response.status !== 408 &&
       response.status !== 429 &&

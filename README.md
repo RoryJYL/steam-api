@@ -5,7 +5,7 @@ Cloudflare Worker that fetches Steam profile + achievement data and caches it in
 ## Endpoints
 
 - `GET /api/profile-summary` — Steam profile and perfect games. Query parameters cannot force a refresh.
-- `GET /api/presence` — Steam presence, cached for five minutes. Only `onlineStatus` and the current game (title, image URL and playtime in minutes) are public. Offline games are suppressed. Unknown or stale status returns `null`.
+- `GET /api/presence` — Steam presence, cached for five minutes. Only online players with explicit public visibility (`communityvisibilitystate === 3`) show a current game (title, image URL and playtime in minutes). Missing or restricted visibility returns offline with no game. Unavailable or stale snapshots return `null`.
 - `GET /api/achievement-details/:appId` — full achievement details for one game in the published perfect-game list. Invalid IDs return 400. Missing or unpublished games return 404 even if historical detail keys remain in KV.
 
 Public visibility follows the last successful profile refresh and KV propagation. After removing a game, verify the new profile and rebuild any prerendered blog pages. The profile and detail endpoints send `Cache-Control: no-store`.

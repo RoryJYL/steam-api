@@ -105,7 +105,10 @@ test("blog reads remain public and refresh=true cannot bypass the cache", async 
   const timestamp = Date.now();
   const data = { perfectGames: [{ appId: 1 }] };
   entries.set("steam:profile:data", { timestamp, data });
-  entries.set("steam:presence:snapshot", { data: null, fetchedAt: timestamp });
+  entries.set("steam:presence:snapshot:v2", {
+    data: null,
+    fetchedAt: timestamp,
+  });
   entries.set("steam:achievements:v5:1", { achievements: [] });
   for (const path of [
     "/api/profile-summary",
@@ -375,7 +378,7 @@ test("only currently published perfect games expose details, even with a stale i
   assert.equal(upstream.mock.callCount(), 0);
 });
 
-test("legacy Steam presence exposes only display fields and hides offline games", async (t) => {
+test("cached Steam presence exposes only display fields and hides offline games", async (t) => {
   const { entries, request } = fixture(t);
   const game = { title: "Game", imageUrl: "cover", playtimeMinutes: 25 };
   const data = {
@@ -384,25 +387,53 @@ test("legacy Steam presence exposes only display fields and hides offline games"
     fetchedAt: "private",
     game: { ...game, appId: 42 },
   };
-  entries.set("steam:presence:snapshot", { fetchedAt: Date.now(), data });
+  entries.set("steam:presence:snapshot:v2", { fetchedAt: Date.now(), data });
   const read = async () => (await request("/api/presence")).json();
   assert.deepEqual(await read(), { onlineStatus: "online", game });
   data.onlineStatus = "offline";
   assert.deepEqual(await read(), { onlineStatus: "offline", game: null });
 });
 
+function failedStream(url, status) {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.error(new Error(`Connection closed for ${url}`));
+    },
+  });
+  return new Response(body, { status });
+}
+
 test("permanent Steam errors do not retry or log request credentials", async (t) => {
   const { upstream, request } = fixture(t);
   const logs = t.mock.method(console, "error", () => {});
-  upstream.mock.mockImplementation(
-    async () => new Response("credential", { status: 403 }),
-  );
+  upstream.mock.mockImplementation(async (url) => failedStream(url, 403));
   assert.equal(await (await request("/api/presence")).json(), null);
   assert.equal(upstream.mock.callCount(), 1);
   assert.doesNotMatch(
     logs.mock.calls.flatMap((c) => c.arguments).join(" "),
-    /credential|key=mock/,
+    /Connection closed|key=mock/,
   );
+});
+
+test("a broken 503 body does not prevent a successful Steam retry", async (t) => {
+  const { upstream, request, entries } = fixture(t);
+  const logs = t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "setTimeout", (fn) => fn());
+  entries.set("steam:games:index", {
+    5: { name: "Game", playtimeMinutes: 99 },
+  });
+  entries.set("steam:header-image:5", "cover");
+  const player = { personastate: 1, communityvisibilitystate: 3, gameid: "5" };
+  upstream.mock.mockImplementationOnce(async (url) => failedStream(url, 503));
+  upstream.mock.mockImplementation(async () =>
+    Response.json({ response: { players: [player] } }),
+  );
+  assert.deepEqual(await (await request("/api/presence")).json(), {
+    onlineStatus: "online",
+    game: { title: "Game", imageUrl: "cover", playtimeMinutes: 99 },
+  });
+  assert.equal(upstream.mock.callCount(), 2);
+  assert.equal(logs.mock.callCount(), 0);
 });
 
 test("a full progress snapshot survives the 30-game window, including older perfect games", async (t) => {
@@ -486,26 +517,64 @@ test("a scheduled refresh without fresh results fails and preserves the old snap
   assert.equal(entries.get("steam:profile:data").timestamp, 1);
 });
 
-test("fresh Steam presence filters nonpublic profiles, including cached game titles", async (t) => {
-  const { entries, request, upstream } = fixture(t);
-  entries.set("steam:games:index", {
-    5: { name: "hidden", playtimeMinutes: 99 },
+for (const visibility of [1, undefined]) {
+  test(`Steam visibility ${visibility} suppresses the game before artwork lookup`, async (t) => {
+    const { entries, request, upstream } = fixture(t);
+    entries.set("steam:games:index", {
+      5: { name: "hidden", playtimeMinutes: 99 },
+    });
+    const player = {
+      personastate: 1,
+      communityvisibilitystate: visibility,
+      gameid: "5",
+    };
+    upstream.mock.mockImplementation(async () =>
+      Response.json({ response: { players: [player] } }),
+    );
+    const res = await request("/api/presence");
+    assert.deepEqual(await res.json(), { onlineStatus: "offline", game: null });
+    assert.equal(upstream.mock.callCount(), 1);
   });
-  entries.set("steam:header-image:5", "cover");
-  upstream.mock.mockImplementation(async () =>
-    Response.json({
-      response: {
-        players: [
-          {
-            personastate: 1,
-            communityvisibilitystate: 1,
-            gameid: "5",
-            lastlogoff: 1234,
-          },
-        ],
-      },
-    }),
+}
+
+test("unverified legacy Steam games are not served during cooldown", async (t) => {
+  const { entries, request, upstream } = fixture(t);
+  t.mock.method(console, "error", () => {});
+  entries.set("steam:presence:snapshot", {
+    fetchedAt: Date.now(),
+    data: {
+      onlineStatus: "online",
+      game: { title: "hidden", imageUrl: "cover", playtimeMinutes: 99 },
+    },
+  });
+  upstream.mock.mockImplementation(
+    async () => new Response(null, { status: 403 }),
   );
+  const read = async () => (await request("/api/presence")).json();
+  assert.equal(await read(), null);
+  assert.equal(await read(), null);
+  assert.equal(upstream.mock.callCount(), 1);
+});
+
+test("a failed cache write cannot restore a game after Steam hides it", async (t) => {
+  const { env, entries, request, upstream } = fixture(t);
+  t.mock.method(console, "error", () => {});
+  entries.set("steam:presence:snapshot:v2", {
+    fetchedAt: Date.now() - 6 * 60 * 1000,
+    data: {
+      onlineStatus: "online",
+      game: { title: "previous", imageUrl: "cover", playtimeMinutes: 99 },
+    },
+  });
+  const player = { personastate: 1, communityvisibilitystate: 1 };
+  upstream.mock.mockImplementation(async () =>
+    Response.json({ response: { players: [player] } }),
+  );
+  const put = t.mock.method(env.STEAM_CACHE, "put");
+  put.mock.mockImplementationOnce(async () => {
+    throw new Error("KV unavailable");
+  });
   const res = await request("/api/presence");
   assert.deepEqual(await res.json(), { onlineStatus: "offline", game: null });
+  assert.equal(put.mock.callCount(), 1);
 });
