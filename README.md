@@ -5,8 +5,10 @@ Cloudflare Worker that fetches Steam profile + achievement data and caches it in
 ## Endpoints
 
 - `GET /api/profile-summary` — Steam profile and perfect games. Query parameters cannot force a refresh.
-- `GET /api/presence` — Steam presence, cached for five minutes.
-- `GET /api/achievement-details/:appId` — full achievement details for one game.
+- `GET /api/presence` — Steam presence, cached for five minutes. Only online players with explicit public visibility (`communityvisibilitystate === 3`) show a current game (title, image URL and playtime in minutes). Missing or restricted visibility returns offline with no game. Unavailable or stale snapshots return `null`.
+- `GET /api/achievement-details/:appId` — full achievement details for one game in the published perfect-game list. Invalid IDs return 400. Missing or unpublished games return 404 even if historical detail keys remain in KV.
+
+Public visibility follows the last successful profile refresh and KV propagation. After removing a game, verify the new profile and rebuild any prerendered blog pages. The profile and detail endpoints send `Cache-Control: no-store`.
 
 ## Administration
 
@@ -29,8 +31,8 @@ GetPlayerSummaries + GetOwnedGames (2 requests, parallel)
 ## Cache structure (KV)
 
 - `steam:profile:data` — profile summary + perfect games
-- `steam:achievements:{appId}` — achievement details per game
-- `steam:perfect_games_index` — perfect game index with earned snapshot
+- `steam:achievements:v5:{appId}` — achievement details per game
+- `steam:perfect_games_index:v5` — perfect game index with earned snapshot
 
 Cron pre-warms every 6 hours.
 
@@ -39,6 +41,12 @@ Refresh strategy:
 - Cron runs every six hours. Only the most recently played eligible games are checked for achievement updates.
 - Public reads use the last snapshot regardless of age. An empty cache triggers an initial fetch.
 - If a manual refresh fails, the endpoint returns 502 and preserves the previous snapshot.
+
+### Checking an imported library
+
+A full import needs the per-app `progress` map (earned and total) in `steam:profile:data`. Each refresh checks the 30 most recently played candidates and carries forward previous progress for games still eligible. Summary totals or individual achievement detail keys alone cannot restore that map. Versioned detail keys are independent of the progress map.
+
+After a successful refresh, the `Steam progress snapshot` log reports counts only. `retained` includes older games and failed checks with prior progress. `withoutProgress` includes games with stats but no achievements, so it cannot establish missing achievements by itself. `perfectWithoutDetails` tracks a separate detail-cache gap.
 
 ## Setup
 

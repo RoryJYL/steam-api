@@ -94,11 +94,13 @@ export default {
     ctx.waitUntil(
       (async () => {
         try {
-          await fetchSteamProfile(
+          const profile = await fetchSteamProfile(
             env.STEAM_CACHE,
             env.STEAM_API_KEY,
             env.STEAM_ID64,
           );
+          if (!profile)
+            throw new Error("Steam refresh returned no fresh progress");
         } catch (error) {
           console.error("Scheduled refresh failed", error);
           throw error;

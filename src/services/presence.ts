@@ -1,8 +1,9 @@
 import type { SteamPresenceData } from "../types";
-import { type GamesIndex, getGamesIndex } from "./games-index";
+import { getGamesIndex } from "./games-index";
 import { resolveHeaderImageUrl, steamApi } from "./steam";
 
-const PRESENCE_KEY = "steam:presence:snapshot";
+// 旧快照没有校验资料可见性，刷新失败时也不能回退到旧键。
+const PRESENCE_KEY = "steam:presence:snapshot:v2";
 
 /** 在线状态快照最长复用时间：5 分钟内不重复打 Steam（与前端轮询间隔一致） */
 const PRESENCE_TTL_MS = 5 * 60 * 1000;
@@ -29,7 +30,6 @@ interface SteamPlayerSummary {
   personastate?: number;
   gameid?: string;
   gameextrainfo?: string;
-  lastlogoff?: number;
   communityvisibilitystate?: number;
 }
 
@@ -68,15 +68,28 @@ function needsRefresh(snapshot: Snapshot | null, now: number): boolean {
   return now - snapshot.fetchedAt >= PRESENCE_TTL_MS;
 }
 
-function toPresence(
+async function getGameInfo(kv: KVNamespace, appId: number) {
+  // 游戏库和封面只用于补充展示，任一失败都保留在线状态。
+  const [games, imageUrl] = await Promise.all([
+    getGamesIndex(kv).catch(() => null),
+    resolveHeaderImageUrl(kv, appId).catch(() => null),
+  ]);
+  return { ...games?.[String(appId)], imageUrl };
+}
+
+async function toPresence(
+  kv: KVNamespace,
   player: SteamPlayerSummary,
-  games: GamesIndex,
-  imageUrl: string | null,
-  now: number,
-): SteamPresenceData {
+): Promise<SteamPresenceData> {
+  if (
+    player.personastate !== PERSONA_STATE_ONLINE ||
+    player.communityvisibilitystate !== 3
+  )
+    return { onlineStatus: "offline", game: null };
+
   // gameid 是字符串；非 Steam 快捷方式没有 gameid，"0" 也当没有
   const appId = Number(player.gameid) || null;
-  const known = appId ? games[String(appId)] : undefined;
+  const known = appId ? await getGameInfo(kv, appId) : null;
 
   // gameextrainfo 常常缺失（非 Steam 快捷方式、部分老游戏），名字从 cron 存的索引补
   const title =
@@ -85,20 +98,14 @@ function toPresence(
     (appId ? `Steam 游戏 #${appId}` : null);
 
   return {
-    onlineStatus:
-      player.personastate === PERSONA_STATE_ONLINE ? "online" : "offline",
+    onlineStatus: "online",
     game: title
       ? {
-          appId,
           title,
-          imageUrl,
+          imageUrl: known?.imageUrl ?? null,
           playtimeMinutes: known?.playtimeMinutes ?? null,
         }
       : null,
-    lastLogoff: player.lastlogoff
-      ? new Date(player.lastlogoff * 1000).toISOString()
-      : null,
-    fetchedAt: new Date(now).toISOString(),
   };
 }
 
@@ -110,36 +117,23 @@ async function refresh(
   now: number,
 ): Promise<Snapshot> {
   try {
-    const [response, games] = await Promise.all([
-      steamApi<{ response: { players: SteamPlayerSummary[] } }>(
-        apiKey,
-        "/ISteamUser/GetPlayerSummaries/v0002/",
-        { steamids: steamId },
-      ),
-      // 索引只是锦上添花，读不到也照常出状态
-      getGamesIndex(kv).catch(() => ({}) as GamesIndex),
-    ]);
+    const response = await steamApi<{
+      response: { players: SteamPlayerSummary[] };
+    }>(apiKey, "/ISteamUser/GetPlayerSummaries/v0002/", { steamids: steamId });
 
     const player = response.response.players[0];
     if (!player) {
       throw new Error("Steam profile not found, is the profile public?");
     }
 
-    // 头图只是装饰：图源探测失败绝不能把整次 presence 刷新拖成失败
-    const imageUrl = player.gameid
-      ? await resolveHeaderImageUrl(kv, Number(player.gameid)).catch(
-          (error) => {
-            console.error("Failed to resolve header image", error);
-            return null;
-          },
-        )
-      : null;
-
     const next: Snapshot = {
-      data: toPresence(player, games, imageUrl, now),
+      data: await toPresence(kv, player),
       fetchedAt: now,
     };
-    await writeSnapshot(kv, next);
+    // 已确认的私密状态优先。写入失败也不能回退到之前的公开游戏。
+    await writeSnapshot(kv, next).catch(() =>
+      console.error("Failed to cache Steam presence"),
+    );
     return next;
   } catch (error) {
     console.error("Failed to fetch Steam presence", error);

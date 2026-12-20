@@ -36,15 +36,11 @@ export const SteamPresence = z.object({
   onlineStatus: z.enum(["online", "offline"]),
   game: z
     .object({
-      // 非 Steam 快捷方式没有 appId
-      appId: z.number().nullable(),
       title: z.string(),
       imageUrl: z.string().nullable(),
       playtimeMinutes: z.number().nullable(),
     })
     .nullable(),
-  lastLogoff: z.string().nullable(),
-  fetchedAt: z.string(),
 });
 
 export type SteamPresenceData = z.infer<typeof SteamPresence>;
