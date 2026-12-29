@@ -85,4 +85,4 @@ wrangler dev --kv STEAM_CACHE
 
 Run `pnpm typecheck` after installing dependencies and whenever Wrangler bindings change. It generates the ignored `worker-configuration.d.ts` before running TypeScript. `src/global.d.ts` declares the API key type for checkouts without a local `.dev.vars`.
 
-Run `pnpm test` with Node.js 24 to test the bundled Worker against mock platform responses and in-memory KV. No production credentials are required.
+Run `pnpm test` with the Node.js 26 version pinned in [`.nvmrc`](./.nvmrc) to test the bundled Worker against mock platform responses and in-memory KV. No production credentials are required.
